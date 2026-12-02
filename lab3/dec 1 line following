@@ -1,0 +1,435 @@
+// ======================================
+// LINE FOLLOWING  ->  WALL FOLLOWING
+//
+// LINE mode (unchanged) until the FRONT ultrasonic reads
+// <= FRONT_SWITCH_CM (20 cm). Then one calibrated timed 90-degree
+// right turn, then WALL mode (right-wall PID).
+//
+// To calibrate the turn on the table: set CALIBRATE_TURN = true,
+// upload, power up. After 3 s it does only the right turn and stops.
+// ======================================
+
+// ---------- Right motor ----------
+const int IN1 = 8, IN2 = 7, ENA = 9;
+
+// ---------- Left motor ----------
+const int IN3 = 12, IN4 = 13, ENB = 11;
+
+// ---------- IR sensors (0 = over the line) ----------
+const int LEFT = 10, MIDDLE = A4, RIGHT = 5;
+const int LINE = 0;
+
+// ---------- Ultrasonic sensors ----------
+const int frontTrig = 3;
+const int frontEcho = 4;
+const int sideTrig  = 6;
+const int sideEcho  = 2;
+
+// ======================================
+// MODE + TRANSITION SETTINGS
+// ======================================
+enum Mode { MODE_LINE, MODE_WALL };
+Mode mode = MODE_LINE;
+
+const bool CALIBRATE_TURN = false;         // true = just do the right turn once after 3 s, then stop
+
+const float FRONT_SWITCH_CM = 20.0;        // front wall this close -> do the right turn
+const int   SWITCH_CONFIRM_N = 2;          // consecutive pings needed (filters noise)
+const unsigned long PROBE_MS = 50;         // how often the front sensor is pinged in line mode
+const unsigned long PROBE_TIMEOUT_US = 1500;  // short timeout (~25 cm) so line following isn't slowed
+
+// ---- Timed right turn (CALIBRATE TURN_90_MS) ----
+const unsigned long TURN_90_MS = 100;      // turns too far -> lower (steps of 20). Not enough -> raise.
+const int PIVOT_LEFT_SPEED  = 150;         // left wheel is weaker, gets more power
+const int PIVOT_RIGHT_SPEED = 50;         // right wheel is stronger, trimmed
+const int PIVOT_KICK_LEFT   = 200;         // brief kick to start moving
+const int PIVOT_KICK_RIGHT  = 170;
+const unsigned long PIVOT_KICK_MS = 30;    // kick counts as part of TURN_90_MS
+
+// After the turn, wall mode ignores the front-obstacle turn for this long
+// (stops wall mode from starting its own second 600 ms turn).
+const unsigned long WALL_GRACE_MS = 600;
+unsigned long wallEnteredAt = 0;
+
+unsigned long lastProbe = 0;
+int switchHits = 0;
+
+// ======================================
+// LINE FOLLOWING SETTINGS
+// ======================================
+const int BASE_SPEED     = 130;
+const int APPROACH_SPEED = 100;
+const int TURN_SPEED     = 130;
+const int SHARP_SPEED    = 170;
+const int REVERSE_SPEED  = 120;
+
+const unsigned long REVERSE_MS   = 80;
+const unsigned long MIN_PIVOT_MS = 120;
+const unsigned long MAX_PIVOT_MS = 1500;
+
+const int PUMP_SPEED = 80;
+const unsigned long BOOST_MS = 30;
+
+int currentMove = 0;
+unsigned long moveStart = 0;
+
+int lastSide = -1;              // -1 = line last seen left, +1 = right
+bool pivoting = false;
+bool reversing = false;
+unsigned long phaseStart = 0;
+
+// ======================================
+// WALL FOLLOWING SETTINGS
+// ======================================
+int leftSpeed = 100;
+int rightSpeed = 75;
+
+const int turnSpeed = 150;
+const int turnDuration = 600;
+
+const float set_point = 20.0;
+const float set_point_front = 15.0;
+const float rightDetectDistance = 25.0;
+
+const float Kp = 5.0;
+const float Ki = 1.0;
+const float Kd = 3.0;
+
+float integral = 0;
+float previousError = 0;
+unsigned long previousTime = 0;
+
+// ======================================
+// MOTOR CONTROL
+// ======================================
+// ---------- Drive Motor Function (do not touch) ----------
+void driveMotor(int enPin, int inPin1, int inPin2, int speed) {
+  if (speed > 0)      { digitalWrite(inPin1, HIGH); digitalWrite(inPin2, LOW);  analogWrite(enPin,  speed); }
+  else if (speed < 0) { digitalWrite(inPin1, LOW);  digitalWrite(inPin2, HIGH); analogWrite(enPin, -speed); }
+  else                { digitalWrite(inPin1, LOW);  digitalWrite(inPin2, HIGH); analogWrite(enPin, 0); }
+}
+
+void stopMotors() {
+  currentMove = 0;
+  driveMotor(ENB, IN3, IN4, 0);
+  driveMotor(ENA, IN1, IN2, 0);
+}
+
+int moveSpeed(int move, int normalSpeed) {
+  if (move != currentMove) { currentMove = move; moveStart = millis(); }
+  int s = (millis() - moveStart < BOOST_MS) ? normalSpeed + PUMP_SPEED : normalSpeed;
+  return constrain(s, 0, 255);
+}
+
+void resetPID() {
+  integral = 0;
+  previousError = 0;
+  previousTime = millis();
+}
+
+// ======================================
+// ULTRASONIC
+// ======================================
+float readDistanceT(int trigPin, int echoPin, unsigned long timeoutUs) {
+  digitalWrite(trigPin, LOW);
+  delayMicroseconds(2);
+  digitalWrite(trigPin, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(trigPin, LOW);
+
+  unsigned long duration = pulseIn(echoPin, HIGH, timeoutUs);
+  if (duration == 0) return -1;
+
+  float distance = duration * 0.0343 / 2.0;
+  if (distance < 2 || distance > 300) return -1;
+  return distance;
+}
+
+float readDistance(int trigPin, int echoPin) {
+  return readDistanceT(trigPin, echoPin, 25000);
+}
+
+// ======================================
+// WALL-MODE TURNS
+// ======================================
+void turnLeft() {
+  Serial.println("TURNING LEFT");
+  driveMotor(ENA, IN1, IN2, turnSpeed);
+  driveMotor(ENB, IN3, IN4, -turnSpeed);
+  delay(turnDuration);
+  stopMotors();
+  resetPID();
+}
+
+void turnRight() {
+  Serial.println("TURNING RIGHT");
+  driveMotor(ENA, IN1, IN2, -turnSpeed);
+  driveMotor(ENB, IN3, IN4, turnSpeed);
+  delay(turnDuration);
+  stopMotors();
+  resetPID();
+}
+
+// ======================================
+// LINE -> WALL TRANSITION
+// ======================================
+// One fixed, timed right pivot (no sensors involved)
+void pivotRightTimed() {
+  unsigned long start = millis();
+
+  // Kick to break static friction
+  driveMotor(ENA, IN1, IN2, -PIVOT_KICK_RIGHT);
+  driveMotor(ENB, IN3, IN4,  PIVOT_KICK_LEFT);
+  delay(PIVOT_KICK_MS);
+
+  // Pivot (right wheel trimmed) for the rest of the turn time
+  driveMotor(ENA, IN1, IN2, -PIVOT_RIGHT_SPEED);
+  driveMotor(ENB, IN3, IN4,  PIVOT_LEFT_SPEED);
+  while (millis() - start < TURN_90_MS) { }
+
+  stopMotors();
+  Serial.print("Pivot done, ms: "); Serial.println(millis() - start);
+}
+
+void enterWallMode() {
+  Serial.println("##### SWITCHING: LINE -> WALL (front wall reached, turning right) #####");
+  pivoting = false;
+  reversing = false;
+  stopMotors();
+  delay(150);               // let it settle
+
+  pivotRightTimed();
+
+  delay(150);
+  resetPID();
+  wallEnteredAt = millis(); // starts the grace period
+  mode = MODE_WALL;
+}
+
+// ======================================
+// LINE FOLLOWING (one step per call - logic unchanged)
+// ======================================
+void lineStep() {
+  // ---- Check front sensor for the wall (fast, short timeout) ----
+  if (millis() - lastProbe >= PROBE_MS) {
+    lastProbe = millis();
+    float f = readDistanceT(frontTrig, frontEcho, PROBE_TIMEOUT_US);
+    if (f > 0 && f <= FRONT_SWITCH_CM) switchHits++;
+    else                               switchHits = 0;
+    if (switchHits >= SWITCH_CONFIRM_N) {
+      enterWallMode();
+      return;
+    }
+  }
+
+  int l = digitalRead(LEFT);
+  int m = digitalRead(MIDDLE);
+  int r = digitalRead(RIGHT);
+
+  bool onL = (l == LINE);
+  bool onM = (m == LINE);
+  bool onR = (r == LINE);
+  bool lost = !onL && !onM && !onR;
+
+  // Track last side only when not in a committed maneuver
+  if (!pivoting && !reversing) {
+    if (onL && !onR)      lastSide = -1;
+    else if (onR && !onL) lastSide = 1;
+  }
+
+  // ---- Start a maneuver when the line is lost ----
+  if (lost && !pivoting && !reversing) {
+    phaseStart = millis();
+    if (REVERSE_MS > 0) reversing = true;
+    else                pivoting = true;
+  }
+
+  // ---- Reverse phase (ignores sensors) ----
+  if (reversing) {
+    if (millis() - phaseStart < REVERSE_MS) {
+      int s = moveSpeed(5, REVERSE_SPEED);
+      driveMotor(ENB, IN3, IN4, -s);
+      driveMotor(ENA, IN1, IN2, -s);
+      return;
+    }
+    reversing = false;
+    pivoting = true;
+    phaseStart = millis();
+  }
+
+  // ---- Committed pivot phase ----
+  if (pivoting) {
+    unsigned long t = millis() - phaseStart;
+    bool found = onL || onM || onR;
+
+    if (t > MIN_PIVOT_MS && found) {
+      pivoting = false;
+    } else {
+      if (t > MAX_PIVOT_MS) {
+        lastSide = -lastSide;
+        phaseStart = millis();
+      }
+      int s = moveSpeed(lastSide == 1 ? 3 : 2, SHARP_SPEED);
+      if (lastSide == 1) {
+        driveMotor(ENB, IN3, IN4,  s);
+        driveMotor(ENA, IN1, IN2, -s);
+      } else {
+        driveMotor(ENB, IN3, IN4, -s);
+        driveMotor(ENA, IN1, IN2,  s);
+      }
+      return;
+    }
+  }
+
+  // ---- Normal following ----
+  if (onM && !onL && !onR) {
+    int s = moveSpeed(1, BASE_SPEED);
+    driveMotor(ENB, IN3, IN4, s);
+    driveMotor(ENA, IN1, IN2, s);
+  }
+  else if (onM && (onL || onR)) {
+    int s = moveSpeed(4, APPROACH_SPEED);
+    driveMotor(ENB, IN3, IN4, s);
+    driveMotor(ENA, IN1, IN2, s);
+  }
+  else {
+    int s = moveSpeed(lastSide == 1 ? 3 : 2, TURN_SPEED);
+    if (lastSide == 1) {
+      driveMotor(ENB, IN3, IN4,  s);
+      driveMotor(ENA, IN1, IN2, -s);
+    } else {
+      driveMotor(ENB, IN3, IN4, -s);
+      driveMotor(ENA, IN1, IN2,  s);
+    }
+  }
+
+  // Telemetry
+  static unsigned long lastPrint = 0;
+  if (millis() - lastPrint >= 100) {
+    lastPrint = millis();
+    Serial.print("L:"); Serial.print(l);
+    Serial.print(" M:"); Serial.print(m);
+    Serial.print(" R:"); Serial.print(r);
+    Serial.print(" side:"); Serial.println(lastSide);
+  }
+}
+
+// ======================================
+// WALL FOLLOWING (logic unchanged, plus grace period after the switch)
+// ======================================
+void wall_following() {
+
+  // Read front sensor first
+  float frontDistance = readDistance(frontTrig, frontEcho);
+
+  bool inGrace = (millis() - wallEnteredAt < WALL_GRACE_MS);
+
+  // Check for front obstacle (skipped during the grace period)
+  if (!inGrace && frontDistance > 0 && frontDistance <= set_point_front) {
+
+    Serial.println("FRONT OBSTACLE!");
+
+    float rightDistance = readDistance(sideTrig, sideEcho);
+
+    if (rightDistance > 0 && rightDistance <= rightDetectDistance) {
+      Serial.println("RIGHT SIDE BLOCKED");
+      turnLeft();
+    } else {
+      Serial.println("RIGHT SIDE CLEAR");
+      turnRight();
+    }
+    return;
+  }
+
+  // ---- Normal right wall following ----
+  float currentDistance = readDistance(sideTrig, sideEcho);
+
+  // No right wall detected: drive straight
+  if (currentDistance < 0) {
+    driveMotor(ENA, IN1, IN2, rightSpeed);
+    driveMotor(ENB, IN3, IN4, leftSpeed);
+    resetPID();
+    Serial.println("No right wall - driving straight");
+    return;
+  }
+
+  unsigned long currentTime = millis();
+  float deltaTime = (currentTime - previousTime) / 1000.0;
+  if (deltaTime <= 0) deltaTime = 0.02;
+  previousTime = currentTime;
+
+  float error = currentDistance - set_point;
+
+  integral += error * deltaTime;
+  integral = constrain(integral, -50.0, 50.0);
+
+  float derivative = (error - previousError) / deltaTime;
+  previousError = error;
+
+  float PID = Kp * error + Ki * integral + Kd * derivative;
+  PID = constrain(PID, -35, 35);
+
+  int adjustedLeft  = constrain(leftSpeed  + int(PID), 0, 255);
+  int adjustedRight = constrain(rightSpeed - int(PID), 0, 255);
+
+  driveMotor(ENA, IN1, IN2, adjustedRight);
+  driveMotor(ENB, IN3, IN4, adjustedLeft);
+
+  Serial.print("Right distance: ");
+  Serial.print(currentDistance);
+  Serial.print(" cm | PID: ");
+  Serial.println(PID);
+}
+
+// ======================================
+// SERIAL MODE INDICATOR
+// ======================================
+void printMode() {
+  static unsigned long lastModePrint = 0;
+  if (millis() - lastModePrint >= 500) {
+    lastModePrint = millis();
+    Serial.print("=== MODE: ");
+    Serial.println(mode == MODE_LINE ? "LINE FOLLOWING ===" : "WALL FOLLOWING ===");
+  }
+}
+
+// ======================================
+// SETUP / LOOP
+// ======================================
+void setup() {
+  Serial.begin(9600);
+
+  pinMode(ENA, OUTPUT); pinMode(ENB, OUTPUT);
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+
+  pinMode(LEFT, INPUT); pinMode(MIDDLE, INPUT); pinMode(RIGHT, INPUT);
+
+  pinMode(frontTrig, OUTPUT); pinMode(frontEcho, INPUT);
+  pinMode(sideTrig, OUTPUT);  pinMode(sideEcho, INPUT);
+
+  stopMotors();
+  resetPID();
+  mode = MODE_LINE;
+
+  if (CALIBRATE_TURN) {
+    Serial.println("CALIBRATE: turning right in 3 s...");
+    delay(3000);
+    pivotRightTimed();
+    Serial.println("CALIBRATE: done. Adjust TURN_90_MS, re-upload.");
+    while (true) { }          // halt
+  }
+
+  Serial.println("START: LINE MODE");
+}
+
+void loop() {
+  printMode();
+
+  if (mode == MODE_LINE) {
+    lineStep();
+  } else {
+    wall_following();
+    delay(30);
+  }
+}
