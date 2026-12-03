@@ -1,0 +1,935 @@
+// ============================================================
+// LINE FOLLOWING -> MAZE WALL FOLLOWING -> OBJECT ARENA
+// Arduino Uno | no Servo library (manual servo pulses on A0)
+// ============================================================
+
+// -------------------- MOTOR PINS --------------------
+const int IN1 = 8;   // right motor
+const int IN2 = 7;
+const int ENA = 9;
+
+const int IN3 = 12;  // left motor
+const int IN4 = 13;
+const int ENB = 11;
+
+// -------------------- IR SENSORS --------------------
+const int LEFT   = 10;
+const int MIDDLE = A4;
+const int RIGHT  = 5;
+const int LINE   = 0;  // black = 0, white = 1
+
+// -------------------- ULTRASONIC SENSORS --------------------
+const int frontTrig = 3;  // mounted on servo
+const int frontEcho = 4;
+const int sideTrig  = 6;
+const int sideEcho  = 2;
+
+// -------------------- SERVO --------------------
+const int servoPin     = A0;
+const int SERVO_CENTER = 90;
+const int SERVO_MIN_US = 500;
+const int SERVO_MAX_US = 2400;
+
+// -------------------- MODES --------------------
+enum Mode {
+  MODE_LINE,
+  MODE_WALL,
+  MODE_ARENA
+};
+Mode mode = MODE_LINE;
+
+// -------------------- LINE -> MAZE SETTINGS --------------------
+const float         FRONT_SWITCH_CM  = 22.0;
+const unsigned long LINE_LOST_MS     = 200;
+const int           SWITCH_CONFIRM_N = 3;
+const unsigned long PROBE_MS         = 60;
+const unsigned long PROBE_TIMEOUT_US = 5000;
+
+unsigned long lastProbe         = 0;
+int           switchHits        = 0;
+unsigned long lineLostSince     = 0;
+bool          entranceCandidate = false;
+
+// -------------------- LINE FOLLOWING SETTINGS --------------------
+const int BASE_SPEED     = 130;
+const int APPROACH_SPEED = 100;
+const int TURN_SPEED     = 130;
+const int SHARP_SPEED    = 170;
+const int REVERSE_SPEED  = 120;
+
+const unsigned long REVERSE_MS   = 80;
+const unsigned long MIN_PIVOT_MS = 120;
+const unsigned long MAX_PIVOT_MS = 1500;
+const int           PUMP_SPEED   = 80;
+const unsigned long BOOST_MS     = 30;
+
+int           currentMove = 0;
+unsigned long moveStart   = 0;
+int           lastSide    = -1;  // -1 = left, +1 = right
+bool          pivoting    = false;
+bool          reversing   = false;
+unsigned long phaseStart  = 0;
+const char*   lineState   = "START";
+
+// -------------------- MAZE WALL FOLLOWING SETTINGS --------------------
+// Starting values discussed for a faster maze speed.
+int leftSpeed  = 125;
+int rightSpeed = 100;
+
+const float set_point           = 12.0;
+const float set_point_front     = 15.0;
+const float rightDetectDistance = 25.0;
+
+const float Kp = 5.0;
+const float Ki = 1.0;
+const float Kd = 3.0;
+
+float         integral      = 0;
+float         previousError = 0;
+unsigned long previousTime  = 0;
+
+const char* wallState     = "START";
+float       lastFront     = -1;
+float       lastRight     = -1;
+bool firstTurnDone = false;
+
+// Reduce rightward steering immediately after the initial turn.
+const unsigned long STRAIGHT_AFTER_TURN_MS = 2000;
+const unsigned long MAX_RIGHT_CORRECTION_MS = 100;
+unsigned long wallModeStart = 0;
+
+// Maze pivot calibration values from your current sketch.
+const unsigned long TURN_RIGHT_MS  = 350;
+const unsigned long TURN_LEFT_MS   = 350;
+const int           TURN_LEFT_PWR  = 170;
+const int           TURN_RIGHT_PWR = 150;
+const int           KICK_LEFT      = 230;
+const int           KICK_RIGHT     = 210;
+const unsigned long KICK_MS        = 30;
+
+// -------------------- MAZE EXIT DETECTION --------------------
+// Exit when BOTH the front and right ultrasonic sensors see no wall.
+// A short confirmation prevents one bad ultrasonic reading from ending the maze.
+const float         NO_WALL_DISTANCE   = 40.0;
+const unsigned long NO_WALL_CONFIRM_MS = 1000;
+unsigned long       noWallSince        = 0;
+
+// -------------------- ARENA / OBJECT SCAN SETTINGS --------------------
+const int ARENA_LEFT_SPEED  = 75;
+const int ARENA_RIGHT_SPEED = 65;
+
+const unsigned long ARENA_STEP_FORWARD_MS = 300;
+
+const int           SWEEP_STEP          = 5;
+const int           SWEEP_N             = (180 / SWEEP_STEP) + 1;  // 37 readings
+const unsigned long SERVO_MOVE_MS       = 70;
+const float         MAX_OBJECT_RANGE    = 120.0;
+const float         EDGE_JUMP_CM        = 8.0;
+const float         MIN_OBJECT_WIDTH_CM = 2.0;
+const float         OBJECT_STOP_DIST    = 3.0;
+const int           STOP_CONFIRM_N      = 2;
+
+// Servo angle direction: true means larger angle points left.
+const bool HIGH_ANGLE_IS_LEFT = true;
+
+// Boundary logic: black floor = 0, white boundary tape = 1.
+// Scanning starts immediately at maze exit. Boundary protection becomes
+// active once all three IR sensors have reached the arena floor.
+bool arenaBoundaryArmed = false;
+
+float sweepDist[37];
+int   largestObjectAngle    = -1;
+float largestObjectDistance = -1;
+float largestObjectWidth    = 0;
+bool  arenaFinished         = false;
+int   objectCloseCount      = 0;
+
+unsigned long lastArenaStatus = 0;
+
+// ============================================================
+// MOTOR CONTROL
+// ============================================================
+void driveMotor(int enPin, int inPin1, int inPin2, int speed) {
+  speed = constrain(speed, -255, 255);
+
+  if (speed > 0) {
+    digitalWrite(inPin1, HIGH);
+    digitalWrite(inPin2, LOW);
+    analogWrite(enPin, speed);
+  } else if (speed < 0) {
+    digitalWrite(inPin1, LOW);
+    digitalWrite(inPin2, HIGH);
+    analogWrite(enPin, -speed);
+  } else {
+    digitalWrite(inPin1, HIGH);
+    digitalWrite(inPin2, HIGH);
+    analogWrite(enPin, 0);
+  }
+}
+
+void stopMotors() {
+  currentMove = 0;
+  driveMotor(ENA, IN1, IN2, 0);
+  driveMotor(ENB, IN3, IN4, 0);
+}
+
+void resetPID() {
+  integral      = 0;
+  previousError = 0;
+  previousTime  = millis();
+}
+
+int moveSpeed(int move, int normalSpeed) {
+  if (move != currentMove) {
+    currentMove = move;
+    moveStart   = millis();
+  }
+
+  int s = (millis() - moveStart < BOOST_MS)
+            ? normalSpeed + PUMP_SPEED
+            : normalSpeed;
+  return constrain(s, 0, 255);
+}
+
+// ============================================================
+// SERVO - MANUAL PWM
+// ============================================================
+void servoPulse(int angle) {
+  angle  = constrain(angle, 0, 180);
+  int us = map(angle, 0, 180, SERVO_MIN_US, SERVO_MAX_US);
+  digitalWrite(servoPin, HIGH);
+  delayMicroseconds(us);
+  digitalWrite(servoPin, LOW);
+}
+
+// Move the servo while continuing to check the arena boundary.
+// Returns false if a boundary is detected.
+bool moveServoChecked(int angle, unsigned long durationMs) {
+  unsigned long start = millis();
+
+  while (millis() - start < durationMs) {
+    servoPulse(angle);
+    delay(18);
+
+    if (mode == MODE_ARENA) {
+      int l = digitalRead(LEFT);
+      int m = digitalRead(MIDDLE);
+      int r = digitalRead(RIGHT);
+
+      // This does NOT delay the scan. It only enables boundary protection
+      // once the robot has driven off the white maze-exit strip onto the floor.
+      if (!arenaBoundaryArmed && l == LINE && m == LINE && r == LINE) {
+        arenaBoundaryArmed = true;
+        Serial.println("ARENA FLOOR REACHED - BOUNDARY PROTECTION ARMED");
+      }
+
+      if (arenaBoundaryArmed && (m != LINE || (l != LINE && r != LINE))) {
+        stopMotors();
+        Serial.println("ARENA BOUNDARY: STOPPING");
+        return false;
+      }
+
+      if (arenaBoundaryArmed && l != LINE) {
+        // Left boundary: steer right (left wheel faster).
+        driveMotor(ENB, IN3, IN4, ARENA_LEFT_SPEED + 25);
+        driveMotor(ENA, IN1, IN2, ARENA_RIGHT_SPEED - 20);
+      } else if (arenaBoundaryArmed && r != LINE) {
+        // Right boundary: steer left (right wheel faster).
+        driveMotor(ENA, IN1, IN2, ARENA_RIGHT_SPEED + 20);
+        driveMotor(ENB, IN3, IN4, ARENA_LEFT_SPEED - 25);
+      }
+    }
+  }
+  return true;
+}
+
+// ============================================================
+// ULTRASONIC
+// ============================================================
+float readDistanceT(int trigPin, int echoPin, unsigned long timeoutUs) {
+  digitalWrite(trigPin, LOW);
+  delayMicroseconds(2);
+  digitalWrite(trigPin, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(trigPin, LOW);
+
+  unsigned long duration = pulseIn(echoPin, HIGH, timeoutUs);
+  if (duration == 0) return -1;
+
+  float distance = duration * 0.0343 / 2.0;
+  if (distance < 2 || distance > 300) return -1;
+  return distance;
+}
+
+float readDistance(int trigPin, int echoPin) {
+  return readDistanceT(trigPin, echoPin, 25000);
+}
+
+float readStable(int trigPin, int echoPin) {
+  float values[3];
+  int   n = 0;
+
+  for (int i = 0; i < 3; i++) {
+    float d = readDistance(trigPin, echoPin);
+    if (d > 0) values[n++] = d;
+    delay(5);
+  }
+
+  if (n < 2) return -1;
+  if (n == 2) return (values[0] + values[1]) / 2.0;
+
+  // Median of three.
+  if (values[0] > values[1]) {
+    float t   = values[0];
+    values[0] = values[1];
+    values[1] = t;
+  }
+  if (values[1] > values[2]) {
+    float t   = values[1];
+    values[1] = values[2];
+    values[2] = t;
+  }
+  if (values[0] > values[1]) {
+    float t   = values[0];
+    values[0] = values[1];
+    values[1] = t;
+  }
+  return values[1];
+}
+
+// ============================================================
+// TIMED PIVOTS FOR THE MAZE
+// dir = +1 right, dir = -1 left
+// ============================================================
+void pivotTimed(int dir, unsigned long durationMs) {
+  unsigned long start = millis();
+
+  driveMotor(ENA, IN1, IN2, -dir * KICK_RIGHT);
+  driveMotor(ENB, IN3, IN4, dir * KICK_LEFT);
+  delay(KICK_MS);
+
+  driveMotor(ENA, IN1, IN2, -dir * TURN_RIGHT_PWR);
+  driveMotor(ENB, IN3, IN4, dir * TURN_LEFT_PWR);
+
+  while (millis() - start < durationMs) {
+    // Hold the pivot.
+  }
+
+  stopMotors();
+  delay(100);
+  resetPID();
+}
+
+void turnRight() {
+  Serial.println("EVENT: TURNING RIGHT");
+  pivotTimed(1, TURN_RIGHT_MS);
+}
+
+void turnLeft() {
+  Serial.println("EVENT: TURNING LEFT");
+  pivotTimed(-1, TURN_LEFT_MS);
+}
+
+// ============================================================
+// MODE TRANSITIONS
+// ============================================================
+void enterWallMode(const char* reason) {
+  Serial.println();
+  Serial.println("==============================");
+  Serial.println("LINE ENDED - ENTERING MAZE");
+  Serial.print("Reason: ");
+  Serial.println(reason);
+  Serial.print("Front distance: ");
+  Serial.println(lastFront);
+  Serial.println("==============================");
+
+  pivoting  = false;
+  reversing = false;
+  stopMotors();
+  delay(200);
+
+  resetPID();
+  Serial.println("INITIAL 90 DEGREE RIGHT TURN");
+  turnRight();
+
+  firstTurnDone = true;
+  wallModeStart = millis();
+  wallState     = "FOLLOWING";
+  mode          = MODE_WALL;
+  Serial.println("WALL MODE STARTED");
+}
+
+void enterArenaMode() {
+  stopMotors();
+  delay(150);
+
+  mode               = MODE_ARENA;
+  arenaBoundaryArmed = false;
+  noWallSince        = 0;
+  arenaFinished      = false;
+  objectCloseCount   = 0;
+
+  Serial.println();
+  Serial.println("==============================");
+  Serial.println("MAZE EXIT DETECTED");
+  Serial.println("ENTERING ARENA MODE");
+  Serial.println("==============================");
+
+  // Do not wait for the IR sensors or a floor-colour condition.
+  // arenaStep() starts the existing servo sweep on the next loop.
+}
+
+// ============================================================
+// LINE FOLLOWING
+// ============================================================
+void lineStep() {
+  int l = digitalRead(LEFT);
+  int m = digitalRead(MIDDLE);
+  int r = digitalRead(RIGHT);
+
+  bool onL  = (l == LINE);
+  bool onM  = (m == LINE);
+  bool onR  = (r == LINE);
+  bool lost = !onL && !onM && !onR;
+
+  if (lost) {
+    if (lineLostSince == 0) lineLostSince = millis();
+  } else {
+    lineLostSince     = 0;
+    switchHits        = 0;
+    entranceCandidate = false;
+  }
+
+  unsigned long lostMs = lineLostSince ? millis() - lineLostSince : 0;
+
+  if (millis() - lastProbe >= PROBE_MS) {
+    lastProbe = millis();
+    lastFront = readDistanceT(frontTrig, frontEcho, PROBE_TIMEOUT_US);
+
+    bool lineEnded    = lostMs >= LINE_LOST_MS;
+    bool wallAhead    = (lastFront > 0 && lastFront <= FRONT_SWITCH_CM);
+    entranceCandidate = lost && wallAhead;
+
+    if (lineEnded && wallAhead) switchHits++;
+    else switchHits = 0;
+
+    if (switchHits >= SWITCH_CONFIRM_N) {
+      enterWallMode("LINE ENDED + FRONT WALL");
+      return;
+    }
+  }
+
+  if (lost && entranceCandidate) {
+    pivoting  = false;
+    reversing = false;
+    stopMotors();
+    lineState = "CHECKING ENTRANCE";
+    return;
+  }
+
+  if (!pivoting && !reversing) {
+    if (onL && !onR) lastSide = -1;
+    else if (onR && !onL) lastSide = 1;
+  }
+
+  if (lost && !pivoting && !reversing) {
+    phaseStart = millis();
+    if (REVERSE_MS > 0) reversing = true;
+    else pivoting = true;
+  }
+
+  if (reversing) {
+    lineState = "REVERSE";
+
+    if (millis() - phaseStart < REVERSE_MS) {
+      int s = moveSpeed(5, REVERSE_SPEED);
+      driveMotor(ENB, IN3, IN4, -s);
+      driveMotor(ENA, IN1, IN2, -s);
+      return;
+    }
+
+    reversing  = false;
+    pivoting   = true;
+    phaseStart = millis();
+  }
+
+  if (pivoting) {
+    unsigned long t     = millis() - phaseStart;
+    bool          found = onL || onM || onR;
+
+    if (t > MIN_PIVOT_MS && found) {
+      pivoting = false;
+    } else {
+      lineState = "PIVOT";
+
+      if (t > MAX_PIVOT_MS) {
+        lastSide   = -lastSide;
+        phaseStart = millis();
+      }
+
+      int s = moveSpeed(lastSide == 1 ? 3 : 2, SHARP_SPEED);
+
+      if (lastSide == 1) {
+        driveMotor(ENB, IN3, IN4, s);
+        driveMotor(ENA, IN1, IN2, -s);
+      } else {
+        driveMotor(ENB, IN3, IN4, -s);
+        driveMotor(ENA, IN1, IN2, s);
+      }
+      return;
+    }
+  }
+
+  if (onM && !onL && !onR) {
+    lineState = "CENTER";
+    int s     = moveSpeed(1, BASE_SPEED);
+    driveMotor(ENB, IN3, IN4, s);
+    driveMotor(ENA, IN1, IN2, s);
+  } else if (onM && (onL || onR)) {
+    lineState = "APPROACH";
+    int s     = moveSpeed(4, APPROACH_SPEED);
+    driveMotor(ENB, IN3, IN4, s);
+    driveMotor(ENA, IN1, IN2, s);
+  } else {
+    lineState = "CORRECT";
+    int s     = moveSpeed(lastSide == 1 ? 3 : 2, TURN_SPEED);
+
+    if (lastSide == 1) {
+      driveMotor(ENB, IN3, IN4, s);
+      driveMotor(ENA, IN1, IN2, -s);
+    } else {
+      driveMotor(ENB, IN3, IN4, -s);
+      driveMotor(ENA, IN1, IN2, s);
+    }
+  }
+}
+
+// ============================================================
+// WALL FOLLOWING + MAZE EXIT DETECTION
+// ============================================================
+void wall_following() {
+  // Check both available ultrasonic directions before wall-following.
+  float frontDistance = readDistance(frontTrig, frontEcho);
+  float rightDistance = readDistance(sideTrig, sideEcho);
+  lastFront           = frontDistance;
+  lastRight           = rightDistance;
+
+  bool noFrontWall = (frontDistance < 0 || frontDistance > NO_WALL_DISTANCE);
+  bool noRightWall = (rightDistance < 0 || rightDistance > NO_WALL_DISTANCE);
+
+  if (noFrontWall && noRightWall) {
+    if (noWallSince == 0) noWallSince = millis();
+
+    if (millis() - noWallSince >= NO_WALL_CONFIRM_MS) {
+      Serial.println("FRONT AND RIGHT WALLS ABSENT - MAZE EXIT");
+      enterArenaMode();
+      return;
+    }
+  } else {
+    noWallSince = 0;
+  }
+
+  // Front obstacle handling. The initial right turn has already happened
+  // in enterWallMode(), so subsequent front-blocked situations turn left.
+  if (frontDistance > 0 && frontDistance <= set_point_front) {
+    wallState = "TURN-L";
+    Serial.println("FRONT BLOCKED: TURN LEFT");
+    turnLeft();
+    return;
+  }
+
+  if (rightDistance < 0) {
+    driveMotor(ENA, IN1, IN2, rightSpeed);
+    driveMotor(ENB, IN3, IN4, leftSpeed);
+    resetPID();
+    wallState = "NO-WALL";
+    return;
+  }
+
+  unsigned long currentTime = millis();
+  float         deltaTime   = (currentTime - previousTime) / 1000.0;
+  if (deltaTime <= 0) deltaTime = 0.02;
+  previousTime = currentTime;
+
+  float error = rightDistance - set_point;
+  integral += error * deltaTime;
+  integral = constrain(integral, -50.0, 50.0);
+
+  float derivative = (error - previousError) / deltaTime;
+  previousError    = error;
+
+  float pid = Kp * error + Ki * integral + Kd * derivative;
+
+// Immediately after the initial right turn, limit how much
+// the robot can steer toward the right-hand dead end.
+if (millis() - wallModeStart < STRAIGHT_AFTER_TURN_MS) {
+  pid = constrain(pid, -10, 35);
+} else {
+  pid = constrain(pid, -35, 35);
+}
+
+  int adjustedLeft  = constrain(leftSpeed + int(pid), 0, 255);
+  int adjustedRight = constrain(rightSpeed - int(pid), 0, 255);
+
+  driveMotor(ENA, IN1, IN2, adjustedRight);
+  driveMotor(ENB, IN3, IN4, adjustedLeft);
+  wallState = "PID";
+}
+
+// ============================================================
+// ARENA BOUNDARY PROTECTION
+// ============================================================
+bool checkArenaBoundary() {
+  int l = digitalRead(LEFT);
+  int m = digitalRead(MIDDLE);
+  int r = digitalRead(RIGHT);
+
+  if (!arenaBoundaryArmed) {
+    if (l == LINE && m == LINE && r == LINE) {
+      arenaBoundaryArmed = true;
+      Serial.println("ARENA FLOOR REACHED - BOUNDARY PROTECTION ARMED");
+    }
+    return false;
+  }
+
+  // Middle sensor or both outside sensors on white: stop.
+  if (m != LINE || (l != LINE && r != LINE)) {
+    stopMotors();
+    Serial.println("BOUNDARY AHEAD: STOP");
+    return true;
+  }
+
+  // Left sensor on white: steer right.
+  if (l != LINE) {
+    driveMotor(ENB, IN3, IN4, ARENA_LEFT_SPEED + 25);
+    driveMotor(ENA, IN1, IN2, ARENA_RIGHT_SPEED - 20);
+    return true;
+  }
+
+  // Right sensor on white: steer left.
+  if (r != LINE) {
+    driveMotor(ENA, IN1, IN2, ARENA_RIGHT_SPEED + 20);
+    driveMotor(ENB, IN3, IN4, ARENA_LEFT_SPEED - 25);
+    return true;
+  }
+
+  return false;
+}
+
+// ============================================================
+// OBJECT SCANNING
+// ============================================================
+void recordReading(int angle, float distance) {
+  int index = angle / SWEEP_STEP;
+
+  if (distance > 0 && distance <= MAX_OBJECT_RANGE) {
+    if (sweepDist[index] < 0 || distance < sweepDist[index]) {
+      sweepDist[index] = distance;
+    }
+  }
+}
+
+// The robot keeps moving forward slowly while the servo scans.
+// It does NOT pivot toward any object.
+bool doArenaSweep() {
+  for (int i = 0; i < SWEEP_N; i++) sweepDist[i] = -1;
+
+  driveMotor(ENA, IN1, IN2, ARENA_RIGHT_SPEED);
+  driveMotor(ENB, IN3, IN4, ARENA_LEFT_SPEED);
+
+  if (!moveServoChecked(0, 500)) return false;
+
+  for (int angle = 0; angle <= 180; angle += SWEEP_STEP) {
+    if (!moveServoChecked(angle, SERVO_MOVE_MS)) return false;
+
+    float d = readStable(frontTrig, frontEcho);
+    recordReading(angle, d);
+
+    if (checkArenaBoundary()) return false;
+  }
+
+  for (int angle = 180; angle >= 0; angle -= SWEEP_STEP) {
+    if (!moveServoChecked(angle, SERVO_MOVE_MS)) return false;
+
+    float d = readStable(frontTrig, frontEcho);
+    recordReading(angle, d);
+
+    if (checkArenaBoundary()) return false;
+  }
+
+  if (!moveServoChecked(SERVO_CENTER, 400)) return false;
+  return true;
+}
+
+// Segment neighbouring readings into objects and estimate width.
+int findLargestObject(float& distanceOut, float& widthOut) {
+  float bestWidth    = 0;
+  float bestDistance = -1;
+  int   bestCenter   = -1;
+
+  int i = 0;
+  while (i < SWEEP_N) {
+    if (sweepDist[i] <= 0) {
+      i++;
+      continue;
+    }
+
+    int   start = i;
+    float sum   = sweepDist[i];
+    int   count = 1;
+
+    while (i + 1 < SWEEP_N &&
+           sweepDist[i + 1] > 0 &&
+           fabs(sweepDist[i + 1] - sweepDist[i]) < EDGE_JUMP_CM) {
+      i++;
+      sum += sweepDist[i];
+      count++;
+    }
+
+    int end = i;
+    i++;
+
+    float averageDistance = sum / count;
+    float angularWidth    = count * SWEEP_STEP;
+    float width           = 2.0 * averageDistance * tan(angularWidth * PI / 360.0);
+    int   center          = ((start + end) * SWEEP_STEP) / 2;
+
+    Serial.print("Object @ ");
+    Serial.print(center);
+    Serial.print(" deg | distance ");
+    Serial.print(averageDistance);
+    Serial.print(" cm | estimated width ");
+    Serial.print(width);
+    Serial.println(" cm");
+
+    if (width >= MIN_OBJECT_WIDTH_CM && width > bestWidth) {
+      bestWidth    = width;
+      bestCenter   = center;
+      bestDistance = averageDistance;
+    }
+  }
+
+  distanceOut = bestDistance;
+  widthOut    = bestWidth;
+  return bestCenter;
+}
+
+// ============================================================
+// ARENA MODE
+// ============================================================
+// ============================================================
+// ARENA MODE
+// ============================================================
+// ============================================================
+// ARENA MODE
+// ============================================================
+void arenaStep() {
+
+  if (arenaFinished) {
+    stopMotors();
+    servoPulse(SERVO_CENTER);
+    return;
+  }
+
+  // Keep repeating: scan, move forward, scan again.
+  while (true) {
+
+    Serial.println("STARTING OBJECT SCAN");
+
+    bool scanOK = doArenaSweep();
+    stopMotors();
+
+    if (!scanOK) {
+      arenaFinished = true;
+      Serial.println("SCAN STOPPED: BOUNDARY DETECTED");
+      return;
+    }
+
+    largestObjectAngle = findLargestObject(
+      largestObjectDistance,
+      largestObjectWidth
+    );
+
+    if (largestObjectAngle >= 0) {
+
+      int offset = largestObjectAngle - SERVO_CENTER;
+
+      if (!HIGH_ANGLE_IS_LEFT) {
+        offset = -offset;
+      }
+
+      Serial.print("LARGEST OBJECT: ");
+      Serial.print(largestObjectDistance);
+      Serial.println(" cm away");
+
+      // If an object is detected close enough, turn toward it.
+      if (largestObjectDistance <= 25) {
+
+        if (abs(offset) >= 10) {
+
+          unsigned long turnDuration =
+            (unsigned long)(abs(offset) * TURN_LEFT_MS / 90.0);
+
+          turnDuration = constrain(turnDuration, 80, 350);
+
+          if (offset > 0) {
+            Serial.println("TURNING LEFT TOWARD OBJECT");
+            pivotTimed(-1, turnDuration);
+          } else {
+            Serial.println("TURNING RIGHT TOWARD OBJECT");
+            pivotTimed(1, turnDuration);
+          }
+        }
+
+        moveServoChecked(SERVO_CENTER, 300);
+
+        Serial.println("APPROACHING OBJECT");
+
+        while (true) {
+
+          if (checkArenaBoundary()) {
+            stopMotors();
+            arenaFinished = true;
+            return;
+          }
+
+          float front = readDistance(frontTrig, frontEcho);
+
+          if (front > 0 && front <= OBJECT_STOP_DIST) {
+            objectCloseCount++;
+          } else {
+            objectCloseCount = 0;
+          }
+
+          if (objectCloseCount >= STOP_CONFIRM_N) {
+            stopMotors();
+            arenaFinished = true;
+            Serial.println("OBJECT REACHED");
+            return;
+          }
+
+          int approachSpeed = ARENA_RIGHT_SPEED;
+
+          if (front > 0 && front <= 15) {
+            approachSpeed = 40;
+          }
+
+          driveMotor(ENA, IN1, IN2, approachSpeed);
+          driveMotor(ENB, IN3, IN4, approachSpeed);
+
+          delay(20);
+        }
+      }
+    }
+
+    // No sufficiently close object yet:
+    // move forward a little before scanning again.
+    Serial.println("MOVING FORWARD BEFORE NEXT SCAN");
+
+    moveServoChecked(SERVO_CENTER, 200);
+
+    driveMotor(ENA, IN1, IN2, ARENA_RIGHT_SPEED);
+    driveMotor(ENB, IN3, IN4, ARENA_LEFT_SPEED);
+
+    unsigned long moveStart = millis();
+
+    while (millis() - moveStart < ARENA_STEP_FORWARD_MS) {
+
+      if (checkArenaBoundary()) {
+        stopMotors();
+        arenaFinished = true;
+        Serial.println("BOUNDARY REACHED");
+        return;
+      }
+
+      delay(10);
+    }
+
+    stopMotors();
+
+    // Loop repeats and performs another full servo sweep.
+  }
+}
+
+// ============================================================
+// STATUS
+// ============================================================
+void printStatus() {
+  static unsigned long lastStatus = 0;
+  if (millis() - lastStatus < 250) return;
+  lastStatus = millis();
+
+  if (mode == MODE_LINE) {
+    Serial.print("LINE | ");
+    Serial.print(lineState);
+    Serial.print(" | Front: ");
+    Serial.print(lastFront);
+    Serial.print(" | Hits: ");
+    Serial.print(switchHits);
+    Serial.print(" | Lost: ");
+    Serial.println(lineLostSince ? millis() - lineLostSince : 0);
+  } else if (mode == MODE_WALL) {
+    Serial.print("WALL | ");
+    Serial.print(wallState);
+    Serial.print(" | Front: ");
+    Serial.print(lastFront);
+    Serial.print(" | Right: ");
+    Serial.println(lastRight);
+  } else {
+    Serial.print("ARENA | boundary armed: ");
+    Serial.print(arenaBoundaryArmed);
+    Serial.print(" | largest object angle: ");
+    Serial.println(largestObjectAngle);
+  }
+}
+
+// ============================================================
+// SETUP / LOOP
+// ============================================================
+void setup() {
+  Serial.begin(9600);
+
+  pinMode(ENA, OUTPUT);
+  pinMode(ENB, OUTPUT);
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT);
+  pinMode(IN4, OUTPUT);
+
+  pinMode(LEFT, INPUT);
+  pinMode(MIDDLE, INPUT);
+  pinMode(RIGHT, INPUT);
+
+  pinMode(frontTrig, OUTPUT);
+  pinMode(frontEcho, INPUT);
+  pinMode(sideTrig, OUTPUT);
+  pinMode(sideEcho, INPUT);
+
+  pinMode(servoPin, OUTPUT);
+  digitalWrite(servoPin, LOW);
+
+  stopMotors();
+  resetPID();
+  mode = MODE_LINE;
+
+  // Centre the servo before the robot starts.
+  moveServoChecked(SERVO_CENTER, 500);
+
+  Serial.println("==============================");
+  Serial.println("MAZE ROBOT STARTED");
+  Serial.println("MODE: LINE FOLLOWING");
+  Serial.println("==============================");
+}
+
+void loop() {
+  if (mode == MODE_LINE) {
+    lineStep();
+  } else if (mode == MODE_WALL) {
+    wall_following();
+    delay(30);
+  } else if (mode == MODE_ARENA) {
+    arenaStep();
+  }
+
+  printStatus();
+}
