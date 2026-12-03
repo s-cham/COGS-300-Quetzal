@@ -1,0 +1,314 @@
+// ======================================
+// OBJECT SWEEP - SIMPLE VERSION
+// Sweep -> find biggest object -> turn to it -> drive to it -> stop
+// One speed for everything, no wall following, no state machine
+// ======================================
+
+// ---------- Pins ----------
+const int IN1 = 8,  IN2 = 7,  ENA = 9;    // RIGHT motor
+const int IN3 = 12, IN4 = 13, ENB = 11;   // LEFT motor
+const int frontTrig = 3, frontEcho = 4;   // ultrasonic, mounted on the servo
+const int servoPin = A0;
+const int lineLeftPin   = 10;   // left IR sensor
+const int lineMiddlePin = A4;   // middle IR sensor
+const int lineRightPin  = 5;    // right IR sensor
+
+enum DriveResult { LOST, REACHED, LINE_HIT_LEFT, LINE_HIT_MIDDLE, LINE_HIT_RIGHT };
+
+// ---------- Line sensor ----------
+// Many IR modules output LOW on white and HIGH on black; others are the opposite.
+// If it ignores the line or thinks the floor is a line, flip this.
+const int  WHITE_READS = LOW;
+const unsigned long BACKUP_MS = 400;   // reverse this long after hitting the line
+const int  LINE_TURN_DEG = 90;         // turn this far away from the line
+
+// ---------- Tuning ----------
+const int   SPEED       = 200;     // the ONLY motor speed (raise if motors hum)
+const float RIGHT_TRIM  = 0.85;    // right wheel is stronger, so it runs at 85%
+const float TURN_MS_PER_DEG = 7.0; // CALIBRATE: ms of pivot per degree
+const bool  HIGH_ANGLE_IS_LEFT = true;  // flip if it turns AWAY from the object
+
+const float STOP_DIST     = 12.0;  // cm, stop this close to the object
+const float MAX_RANGE     = 200.0; // cm, ignore readings farther than this
+const float EDGE_JUMP_CM  = 8.0;   // distance jump between angles = new object
+const float MIN_WIDTH_CM  = 2.0;   // narrower = noise
+const float MAX_WIDTH_CM  = 300.0; // wider = wall (lower this to ignore walls)
+const unsigned long LOST_MS  = 1500;   // no reading this long -> re-sweep
+const unsigned long DRIVE_MS = 10000;  // max drive time -> re-sweep
+
+// ---------- Sweep ----------
+const int STEP = 3;                        // degrees per reading (must divide 180)
+const int N = (180 / STEP) + 1;
+float dist[N];
+int servoAngle = 90;
+
+// ---------- Blocked directions (objects past the white line) ----------
+const int BLOCK_DEG   = 40;   // ignore objects within +/- this many degrees of a blocked heading
+const int MAX_BLOCKED = 3;    // remembers the last 3 line hits
+int heading = 0;              // estimated robot heading (degrees, + = left), from commanded pivots
+int blocked[MAX_BLOCKED];
+int numBlocked = 0, nextBlocked = 0;
+
+// ======================================
+// MOTORS
+// ======================================
+void setMotor(int en, int a, int b, int speed) {
+  speed = constrain(speed, -255, 255);
+  digitalWrite(a, speed > 0);
+  digitalWrite(b, speed < 0);
+  analogWrite(en, abs(speed));
+}
+
+// left/right: +1 forward, -1 backward, 0 stop (scaled by SPEED)
+void drive(int left, int right) {
+  setMotor(ENB, IN3, IN4, left * SPEED);
+  setMotor(ENA, IN1, IN2, right * SPEED * RIGHT_TRIM);
+}
+
+void stopMotors() { drive(0, 0); }
+
+// keep an angle in the range -180..180
+int wrapAngle(int a) {
+  while (a > 180)  a -= 360;
+  while (a < -180) a += 360;
+  return a;
+}
+
+// servo angle -> how far the robot must turn (+ = left, - = right)
+int servoToOffset(int angle) {
+  int offset = angle - 90;
+  return HIGH_ANGLE_IS_LEFT ? offset : -offset;
+}
+
+bool isBlocked(int absHeading) {
+  for (int k = 0; k < numBlocked; k++) {
+    if (abs(wrapAngle(absHeading - blocked[k])) <= BLOCK_DEG) return true;
+  }
+  return false;
+}
+
+void blockCurrentHeading() {
+  blocked[nextBlocked] = heading;
+  nextBlocked = (nextBlocked + 1) % MAX_BLOCKED;
+  if (numBlocked < MAX_BLOCKED) numBlocked++;
+  Serial.print("Blocked heading "); Serial.println(heading);
+}
+
+// offset > 0 = turn left, < 0 = turn right
+void pivot(int offset) {
+  if (abs(offset) < 3) return;
+  heading = wrapAngle(heading + offset);
+  Serial.print("PIVOT "); Serial.println(offset);
+  if (offset > 0) drive(-1,  1);
+  else            drive( 1, -1);
+  delay(abs(offset) * TURN_MS_PER_DEG);
+  stopMotors();
+  delay(150);
+}
+
+// ======================================
+// SERVO (manual pulses on A0)
+// ======================================
+void servoPulse(int angle) {
+  int us = map(constrain(angle, 0, 180), 0, 180, 500, 2400);
+  digitalWrite(servoPin, HIGH);
+  delayMicroseconds(us);
+  digitalWrite(servoPin, LOW);
+}
+
+void moveServo(int angle, unsigned long ms) {
+  servoAngle = angle;
+  unsigned long t = millis();
+  while (millis() - t < ms) { servoPulse(angle); delay(18); }
+}
+
+// ======================================
+// ULTRASONIC
+// ======================================
+float readDistance() {
+  digitalWrite(frontTrig, LOW);  delayMicroseconds(2);
+  digitalWrite(frontTrig, HIGH); delayMicroseconds(10);
+  digitalWrite(frontTrig, LOW);
+  unsigned long d = pulseIn(frontEcho, HIGH, 25000);
+  if (d == 0) return -1;
+  float cm = d * 0.0343 / 2.0;
+  return (cm < 2 || cm > 300) ? -1 : cm;
+}
+
+// Median of 3 pings (-1 if fewer than 2 valid)
+float readStable() {
+  float v[3]; int n = 0;
+  for (int i = 0; i < 3; i++) {
+    float d = readDistance();
+    if (d > 0) v[n++] = d;
+    servoPulse(servoAngle);
+    delay(5);
+  }
+  if (n < 2) return -1;
+  if (n == 2) return (v[0] + v[1]) / 2.0;
+  if (v[0] > v[1]) { float t = v[0]; v[0] = v[1]; v[1] = t; }
+  if (v[1] > v[2]) { float t = v[1]; v[1] = v[2]; v[2] = t; }
+  if (v[0] > v[1]) { float t = v[0]; v[0] = v[1]; v[1] = t; }
+  return v[1];
+}
+
+// ======================================
+// SWEEP + FIND BIGGEST OBJECT
+// ======================================
+void sweep() {
+  moveServo(0, 500);
+  for (int i = 0; i < N; i++) {
+    moveServo(i * STEP, 70);
+    float d = readStable();
+    dist[i] = (d > 0 && d <= MAX_RANGE) ? d : -1;
+  }
+  moveServo(90, 400);
+}
+
+// Returns servo angle of the widest object, or -1 if none
+int findBiggest() {
+  int bestAngle = -1;
+  float bestWidth = 0;
+  int i = 0;
+
+  while (i < N) {
+    if (dist[i] <= 0) { i++; continue; }
+
+    // group neighbouring readings with similar distance into one object
+    int start = i, last = i;
+    float sum = dist[i];
+    int count = 1;
+    for (int j = i + 1; j < N && j <= last + 2; j++) {   // allows 1 missing reading
+      if (dist[j] <= 0) continue;
+      if (fabs(dist[j] - dist[last]) >= EDGE_JUMP_CM) break;
+      last = j; sum += dist[j]; count++;
+    }
+    i = last + 1;
+
+    float avg   = sum / count;
+    float angW  = (last - start + 1) * STEP;
+    float width = 2.0 * avg * tan(angW * PI / 360.0);
+    int   angle = (start + last) * STEP / 2;
+
+    Serial.print("  object @ "); Serial.print(angle);
+    Serial.print(" deg, "); Serial.print(avg);
+    Serial.print(" cm, width "); Serial.println(width);
+
+    if (width < MIN_WIDTH_CM || width > MAX_WIDTH_CM) continue;
+
+    if (isBlocked(wrapAngle(heading + servoToOffset(angle)))) {
+      Serial.println("    -> ignored (past the line)");
+      continue;
+    }
+
+    if (width > bestWidth) {
+      bestWidth = width;
+      bestAngle = angle;
+    }
+  }
+  return bestAngle;
+}
+
+// ======================================
+// LINE SENSORS
+// ======================================
+bool leftOnLine()  { return digitalRead(lineLeftPin)  == WHITE_READS; }
+bool middleOnLine(){ return digitalRead(lineMiddlePin) == WHITE_READS; }
+bool rightOnLine() { return digitalRead(lineRightPin) == WHITE_READS; }
+
+// ======================================
+// DRIVE TO OBJECT
+// Returns: REACHED, LOST, or LINE_HIT_LEFT / LINE_HIT_RIGHT
+// ======================================
+DriveResult driveToObject() {
+  unsigned long start = millis(), lostSince = 0;
+  int closeCount = 0;
+
+  drive(1, 1);
+  while (millis() - start < DRIVE_MS) {
+    servoPulse(90);
+
+    // white boundary line? stop immediately
+    bool l = leftOnLine(), m = middleOnLine(), r = rightOnLine();
+    if (l || m || r) {
+      stopMotors();
+      if (l) return LINE_HIT_LEFT;
+      if (r) return LINE_HIT_RIGHT;
+      return LINE_HIT_MIDDLE;
+    }
+
+    float d = readDistance();
+
+    // reached? (2 close readings in a row)
+    closeCount = (d > 0 && d <= STOP_DIST) ? closeCount + 1 : 0;
+    if (closeCount >= 2) { stopMotors(); return REACHED; }
+
+    // lost? (no valid reading for a while)
+    if (d < 0 || d > MAX_RANGE) {
+      if (lostSince == 0) lostSince = millis();
+      if (millis() - lostSince > LOST_MS) break;
+    } else {
+      lostSince = 0;
+    }
+    delay(20);
+  }
+  stopMotors();
+  return LOST;
+}
+
+// ======================================
+// SETUP / LOOP
+// ======================================
+void setup() {
+  Serial.begin(9600);
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT); pinMode(ENA, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT); pinMode(ENB, OUTPUT);
+  pinMode(frontTrig, OUTPUT); pinMode(frontEcho, INPUT);
+  pinMode(servoPin, OUTPUT);
+  pinMode(lineLeftPin, INPUT);
+  pinMode(lineMiddlePin, INPUT);
+  pinMode(lineRightPin, INPUT);
+  stopMotors();
+  moveServo(90, 500);
+  Serial.println("START");
+}
+
+void loop() {
+  sweep();
+
+  Serial.println("Objects:");
+  int angle = findBiggest();
+
+  if (angle < 0) {
+    Serial.println("None found - turning 45 right");
+    pivot(-45);
+    return;
+  }
+
+  int offset = servoToOffset(angle);
+  Serial.print("Target: servo "); Serial.print(angle);
+  Serial.print(", turn "); Serial.println(offset);
+
+  pivot(offset);
+
+  DriveResult result = driveToObject();
+
+  if (result == REACHED) {
+    Serial.println("REACHED OBJECT");
+    while (true) { servoPulse(90); delay(20); }   // done
+  }
+
+  if (result == LINE_HIT_LEFT || result == LINE_HIT_MIDDLE || result == LINE_HIT_RIGHT) {
+    Serial.println("WHITE LINE - backing up and turning away");
+    blockCurrentHeading();               // remember: don't go this way again
+    drive(-1, -1);                       // reverse off the line
+    delay(BACKUP_MS);
+    stopMotors();
+    delay(150);
+    // line on the right -> turn left; line on the left or middle -> turn right
+    pivot(result == LINE_HIT_RIGHT ? LINE_TURN_DEG : -LINE_TURN_DEG);
+    return;                              // then sweep again
+  }
+
+  Serial.println("Lost or timed out - re-sweeping");
+}
